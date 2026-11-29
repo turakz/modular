@@ -38,6 +38,7 @@
 #include "Support/Compiler/OperationUtils.h"
 #include "Support/STLExtras.h"
 #include "mlir/IR/ImplicitLocOpBuilder.h"
+#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/SetOperations.h"
 
 using namespace M;
@@ -1418,6 +1419,98 @@ LIT::reduceTraitCompositionSymbols(SharedState &shared,
 
   sortAndDeduplicateTraitSymbols(reduced);
   return reduced;
+}
+
+SmallVector<RedundantTrait>
+LIT::findRedundantTraits(SharedState &shared,
+                         ArrayRef<SmallVector<TraitSymbolAttr>> traitList) {
+  // Returns a trait held by another element that implies `traitSymbol`, held
+  // at `position`, or null if there is none.
+  auto findImpliedBy = [&](size_t position,
+                           TraitSymbolAttr traitSymbol) -> TraitSymbolAttr {
+    for (auto [otherPosition, otherTraits] : llvm::enumerate(traitList)) {
+      if (otherPosition == position)
+        continue;
+      for (TraitSymbolAttr otherTrait : otherTraits) {
+        // Of two plain duplicates, only the later one is redundant. A
+        // duplicate inside a composition, like `Copyable` in
+        // `Copyable & Hashable`, still makes a plain `Copyable` redundant,
+        // since the composition can't be removed.
+        if (otherTrait == traitSymbol && otherPosition > position &&
+            otherTraits.size() == 1)
+          continue;
+        if (llvm::is_contained(
+                shared.declResolver->getCanonicalTrait(otherTrait).getSymbols(),
+                traitSymbol))
+          return otherTrait;
+      }
+    }
+    return {};
+  };
+
+  SmallVector<RedundantTrait> redundantTraits;
+  for (auto [position, traits] : llvm::enumerate(traitList)) {
+    if (traits.size() != 1)
+      continue;
+    TraitSymbolAttr traitSymbol = traits.front();
+    if (TraitSymbolAttr impliedBy = findImpliedBy(position, traitSymbol))
+      redundantTraits.push_back({position, traitSymbol, impliedBy});
+  }
+  return redundantTraits;
+}
+
+SmallVector<SourceRange> LIT::getRemovalRanges(ArrayRef<TraitListEntry> entries,
+                                               const llvm::BitVector &isRemoved,
+                                               bool hasTrailingSeparator) {
+  SmallVector<SourceRange> ranges(entries.size());
+  if (isRemoved.none())
+    return ranges;
+
+  // A removed entry takes the separator after it, or the separator before it
+  // when every entry after it is removed too, so the ranges never overlap.
+  assert(isRemoved.find_last_unset() != -1 &&
+         "an implying entry is never itself removed");
+  size_t firstTrailingRemoved = isRemoved.find_last_unset() + 1;
+
+  for (auto [position, entry] : llvm::enumerate(entries)) {
+    if (!isRemoved.test(position))
+      continue;
+    if (hasTrailingSeparator) {
+      // Remove "Copyable,".
+      ranges[position] =
+          SourceRange::getByteLevel(entry.start, entry.separatorEnd);
+    } else if (position < firstTrailingRemoved) {
+      // Remove "Copyable, " or "Copyable & ".
+      ranges[position] =
+          SourceRange::getByteLevel(entry.start, entries[position + 1].start);
+    } else {
+      // Remove ", Copyable" or " & Copyable".
+      ranges[position] =
+          SourceRange::getByteLevel(entries[position - 1].end, entry.end);
+    }
+  }
+  return ranges;
+}
+
+void LIT::warnRedundantTrait(SharedState &shared, SMLoc loc,
+                             const RedundantTrait &redundantTrait,
+                             SourceRange fixItRange) {
+  MojoInflightDiag diag = shared.emitWarning(loc);
+  if (redundantTrait.impliedBy == redundantTrait.traitSymbol) {
+    diag << "duplicate trait: "
+         << ASTType(shared.declResolver->getCanonicalTrait(
+                redundantTrait.traitSymbol))
+         << " is listed more than once";
+  } else {
+    diag << "redundant trait composition: "
+         << ASTType(shared.declResolver->getCanonicalTrait(
+                redundantTrait.impliedBy))
+         << " already implies "
+         << ASTType(shared.declResolver->getCanonicalTrait(
+                redundantTrait.traitSymbol));
+  }
+  if (fixItRange.isValid())
+    diag << FixIt::remove(fixItRange);
 }
 
 TraitSymbolAttr LIT::extractClosureSymbol(SharedState &shared,

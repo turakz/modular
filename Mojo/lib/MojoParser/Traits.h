@@ -17,6 +17,7 @@
 #include "Mojo/LITDialect/LITOps.h"
 #include "Mojo/MojoParser/ASTDecl.h"
 #include "Support/LLVMCompilerForwardDecls.h"
+#include "llvm/ADT/BitVector.h"
 
 namespace M::KGEN {
 class GetWitnessAttr;
@@ -56,6 +57,58 @@ SmallVector<ConstraintAttr> canonicalizeTraitSymbolsAndConstraints(
 SmallVector<TraitSymbolAttr>
 reduceTraitCompositionSymbols(SharedState &shared,
                               ArrayRef<TraitSymbolAttr> symbols);
+
+/// An element of a trait list that another element already implies.
+struct RedundantTrait {
+  /// The element's position in the trait list, which is in source order.
+  size_t position;
+  /// The redundant trait, e.g. `Copyable`.
+  TraitSymbolAttr traitSymbol;
+  /// The trait elsewhere in the conformance list or composition that already
+  /// implies `traitSymbol`, e.g. `ImplicitlyCopyable`.
+  TraitSymbolAttr impliedBy;
+};
+
+/// Finds the redundant elements of a trait list, such as the entries of a
+/// conformance list or the operands of a `&` composition. `traitList` is in
+/// source order, and each element holds the traits it resolves to: one for a
+/// trait, several for a composition like `Copyable & Hashable` or an alias of
+/// one like `KeyElement`.
+///
+/// For example, `Copyable, Movable, ImplicitlyCopyable` gives
+/// `{0, Copyable, ImplicitlyCopyable}` and `{1, Movable, Copyable}`.
+///
+/// An element that holds several traits is never redundant itself, but its
+/// traits can make other elements redundant. Of two elements that hold the
+/// same single trait, only the later one is redundant.
+SmallVector<RedundantTrait>
+findRedundantTraits(SharedState &shared,
+                    ArrayRef<SmallVector<TraitSymbolAttr>> traitList);
+
+/// Where one entry of a trait list sits in the source.
+struct TraitListEntry {
+  /// The entry's first character.
+  SMLoc start;
+  /// Just past the entry, including any `where` clause.
+  SMLoc end;
+  /// Just past the separator that follows the entry, if it has its own.
+  SMLoc separatorEnd;
+};
+
+/// Returns, for each entry marked in `isRemoved`, the range a fix-it should
+/// remove: the entry along with one neighbouring separator, chosen so that the
+/// ranges never overlap. Unmarked entries get an empty range. `entries` is in
+/// source order. When `hasTrailingSeparator` is true, every entry has a
+/// separator of its own, so each is removed with just that.
+SmallVector<SourceRange> getRemovalRanges(ArrayRef<TraitListEntry> entries,
+                                          const llvm::BitVector &isRemoved,
+                                          bool hasTrailingSeparator);
+
+/// Warns at `loc` that `redundantTrait` is already implied, with a fix-it that
+/// removes `fixItRange` if it is valid.
+void warnRedundantTrait(SharedState &shared, SMLoc loc,
+                        const RedundantTrait &redundantTrait,
+                        SourceRange fixItRange);
 
 /// Return the universal parametric closure trait symbol of a trait composition,
 /// or null if `trait` is null or contains no such symbol.

@@ -136,6 +136,28 @@ public:
   /// affected by this context: those remain hard errors.
   DeferredTypingContext *deferredTypingContext = nullptr;
 
+  /// The operands of a `&` trait composition, collected while its outermost
+  /// `&` is emitted so that it can diagnose the whole chain at once.
+  struct TraitComposition {
+    struct Operand {
+      /// An operand that isn't itself a `&`.
+      const ExprNode *node;
+      /// The traits the operand resolves to.
+      SmallVector<TraitSymbolAttr> traits;
+    };
+    SmallVector<Operand> operands;
+    /// Whether any operand is parenthesized.
+    bool hasParentheses = false;
+    /// When a conformance list sets up this composition for one of its
+    /// entries, the entry's outermost `&`. That `&` adds its operands here and
+    /// leaves the diagnostics to the conformance list.
+    const ExprNode *listEntryRoot = nullptr;
+  };
+
+  /// While the outermost `&` of an expression is emitted, the composition it
+  /// collects into. Null outside of a `&` expression.
+  TraitComposition *traitComposition = nullptr;
+
   /// Return information about the scope we're looking into.
   ASTDecl &getDeclScope() const { return declScope; }
 

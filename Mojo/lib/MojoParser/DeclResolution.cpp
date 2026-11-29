@@ -42,6 +42,7 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/ImplicitLocOpBuilder.h"
 #include "mlir/Transforms/RegionUtils.h"
+#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/StringSwitch.h"
@@ -3010,6 +3011,8 @@ struct ParsedTraitConstraint {
 struct ParsedConformanceEntry {
   ExprNode *typeExpr = nullptr;
   SMLoc loc;
+  /// The `,` or `)` token that follows this entry. Used for fix-its.
+  SMLoc separatorLoc;
   std::optional<ParsedConstraint> constraint;
   /// Set for the `not Trait` spelling.
   bool isNegated = false;
@@ -3375,6 +3378,7 @@ static ParseResult parseOptionalConformanceListSyntax(
         return failure();
     }
 
+    conformance.separatorLoc = p.getToken().getLoc();
     parsedConformances.push_back(conformance);
     return success();
   };
@@ -3382,6 +3386,112 @@ static ParseResult parseOptionalConformanceListSyntax(
       p.parseToken(Token::r_paren, "expected ')' for conformance list"))
     return failure();
   return success();
+}
+
+/// Warns about traits in a struct's conformance list that another listed trait
+/// already implies, e.g. `Copyable` in `struct Foo(Copyable,
+/// ImplicitlyCopyable)`, with a fix-it that removes them.
+///
+/// The list is checked as one flat list of elements: an entry is one element,
+/// except that an entry that is a `&` composition contributes one element per
+/// operand. `writtenTraits` holds the reduced traits written in each entry, and
+/// `entryCompositions` the operands of each composition entry.
+static void warnRedundantConformances(
+    ArrayRef<ParsedConformanceEntry> parsedConformances,
+    ArrayRef<SmallVector<TraitSymbolAttr>> writtenTraits,
+    ArrayRef<IREmitter::TraitComposition> entryCompositions,
+    SharedState &shared) {
+  // Flatten the entries into elements. Elements of `where` and `not` entries
+  // get no traits, so they are never redundant and never imply others, since
+  // removing them or relying on them can change which conditions apply.
+  SmallVector<SmallVector<TraitSymbolAttr>> elementTraits;
+  SmallVector<TraitListEntry> elements;
+  SmallVector<size_t> entryOfElement;
+  SmallVector<size_t> firstElementOfEntry;
+  for (auto [entryIdx, entry] : llvm::enumerate(parsedConformances)) {
+    bool isConditional = entry.constraint.has_value() || entry.isNegated;
+    const IREmitter::TraitComposition &composition =
+        entryCompositions[entryIdx];
+    firstElementOfEntry.push_back(elements.size());
+
+    if (composition.operands.empty()) {
+      elementTraits.push_back(isConditional ? SmallVector<TraitSymbolAttr>()
+                                            : writtenTraits[entryIdx]);
+      elements.push_back({entry.loc, entry.separatorLoc, SMLoc()});
+      entryOfElement.push_back(entryIdx);
+      continue;
+    }
+    for (const IREmitter::TraitComposition::Operand &operand :
+         composition.operands) {
+      llvm::SMRange bytes =
+          shared.diags.convertToSMRange(operand.node->getRange());
+      elementTraits.push_back(isConditional ? SmallVector<TraitSymbolAttr>()
+                                            : operand.traits);
+      elements.push_back({bytes.Start, bytes.End, SMLoc()});
+      entryOfElement.push_back(entryIdx);
+    }
+  }
+  firstElementOfEntry.push_back(elements.size());
+
+  SmallVector<RedundantTrait> redundantTraits =
+      findRedundantTraits(shared, elementTraits);
+  if (redundantTraits.empty())
+    return;
+  llvm::BitVector isElementRedundant(elements.size(), false);
+  for (const RedundantTrait &redundantTrait : redundantTraits)
+    isElementRedundant.set(redundantTrait.position);
+
+  // An entry whose elements are all redundant is removed whole, with a comma.
+  // An entry ends at the `,` or `)` after it, which takes in any `where`
+  // clause.
+  SmallVector<TraitListEntry> entries;
+  llvm::BitVector isEntryRemoved(parsedConformances.size(), false);
+  for (auto [entryIdx, entry] : llvm::enumerate(parsedConformances)) {
+    const char *separator = entry.separatorLoc.getPointer();
+    entries.push_back(
+        {entry.loc, entry.separatorLoc, SMLoc::getFromPointer(separator + 1)});
+    size_t first = firstElementOfEntry[entryIdx];
+    size_t count = firstElementOfEntry[entryIdx + 1] - first;
+    if (isElementRedundant.find_first_unset_in(first, first + count) == -1)
+      isEntryRemoved.set(entryIdx);
+  }
+  bool hasTrailingComma =
+      *parsedConformances.back().separatorLoc.getPointer() == ',';
+  SmallVector<SourceRange> entryRanges =
+      getRemovalRanges(entries, isEntryRemoved, hasTrailingComma);
+
+  // In a composition entry that keeps some operands, each redundant operand is
+  // removed with an `&`, without crossing into the neighbouring entries.
+  SmallVector<SourceRange> elementRanges(elements.size());
+  for (auto [entryIdx, composition] : llvm::enumerate(entryCompositions)) {
+    if (composition.operands.empty() || isEntryRemoved.test(entryIdx) ||
+        composition.hasParentheses)
+      continue;
+    size_t first = firstElementOfEntry[entryIdx];
+    size_t count = firstElementOfEntry[entryIdx + 1] - first;
+    llvm::BitVector isOperandRemoved(count, false);
+    for (size_t operandIdx = 0; operandIdx < count; ++operandIdx)
+      if (isElementRedundant.test(first + operandIdx))
+        isOperandRemoved.set(operandIdx);
+    SmallVector<SourceRange> operandRanges =
+        getRemovalRanges(ArrayRef(elements).slice(first, count),
+                         isOperandRemoved, /*hasTrailingSeparator=*/false);
+    llvm::copy(operandRanges, elementRanges.begin() + first);
+  }
+
+  // Each redundant element gets a warning. A whole-entry removal goes on the
+  // warning for the entry's first element.
+  for (const RedundantTrait &redundantTrait : redundantTraits) {
+    size_t elementIdx = redundantTrait.position;
+    size_t entryIdx = entryOfElement[elementIdx];
+    SourceRange fixItRange = elementRanges[elementIdx];
+    if (isEntryRemoved.test(entryIdx))
+      fixItRange = elementIdx == firstElementOfEntry[entryIdx]
+                       ? entryRanges[entryIdx]
+                       : SourceRange();
+    warnRedundantTrait(shared, elements[elementIdx].start, redundantTrait,
+                       fixItRange);
+  }
 }
 
 /// For a parsed conformance list, resolve parent trait types and emit
@@ -3439,9 +3549,21 @@ static ParseResult resolveConformanceList(
 
   DenseMap<TraitSymbolAttr, std::pair<TraitSymbolAttr, SMLoc>> *inheritedFrom =
       decl.getTraitConformanceLineage(/*createIfMissing=*/true);
+  // The traits written in each entry, recorded for structs only.
+  SmallVector<SmallVector<TraitSymbolAttr>> writtenTraits(
+      parsedConformances.size());
+  // The operands of each entry that is a `&` composition, recorded for structs
+  // only, so the list can be diagnosed as a whole.
+  SmallVector<IREmitter::TraitComposition> entryCompositions(
+      parsedConformances.size());
 
-  for (const ParsedConformanceEntry &conformance : parsedConformances) {
+  for (auto [parsedIdx, conformance] : llvm::enumerate(parsedConformances)) {
     IREmitter typeEmitter(declScope, EC_Type);
+    if (explicitTraits) {
+      entryCompositions[parsedIdx].listEntryRoot =
+          conformance.typeExpr->getWithoutParens();
+      typeEmitter.traitComposition = &entryCompositions[parsedIdx];
+    }
     ASTType type = typeEmitter.emitExprType(conformance.typeExpr,
                                             /*allowUnbound=*/false);
     if (!type)
@@ -3499,8 +3621,10 @@ static ParseResult resolveConformanceList(
       // We used the reduced set to detect conflict constraints.
       SmallVector<TraitSymbolAttr> reduced =
           reduceTraitCompositionSymbols(shared, traitType.getSymbols());
-      if (explicitTraits)
+      if (explicitTraits) {
         explicitTraits->insert_range(reduced);
+        writtenTraits[parsedIdx] = reduced;
+      }
 
       if (traitConstraints) {
         for (TraitSymbolAttr symbol : reduced) {
@@ -3566,6 +3690,9 @@ static ParseResult resolveConformanceList(
       immediateParents.insert(symbol);
     }
   }
+
+  warnRedundantConformances(parsedConformances, writtenTraits,
+                            entryCompositions, shared);
   return success();
 }
 

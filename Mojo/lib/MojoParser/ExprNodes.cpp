@@ -3894,6 +3894,45 @@ ExprNode::ELVIITResult BinOpNode::emitLValueIfImplicitlyTyped(
   return {}; // Failure emitting the LValue.
 }
 
+/// Warns about operands of a `&` trait composition that another operand
+/// already implies, with a fix-it that removes each one along with one `&`.
+/// Compositions with parenthesized operands get warnings but no fix-its.
+static void
+warnRedundantComposition(const IREmitter::TraitComposition &composition,
+                         IREmitter &emitter) {
+  SharedState &shared = emitter.shared;
+
+  SmallVector<SmallVector<TraitSymbolAttr>> traitList;
+  for (const IREmitter::TraitComposition::Operand &operand :
+       composition.operands)
+    traitList.push_back(operand.traits);
+  SmallVector<RedundantTrait> redundantTraits =
+      findRedundantTraits(shared, traitList);
+  if (redundantTraits.empty())
+    return;
+
+  // An operand's byte range is where it sits. A `&` never trails the last
+  // operand, so `separatorEnd` is unused.
+  SmallVector<TraitListEntry> entries;
+  for (const IREmitter::TraitComposition::Operand &operand :
+       composition.operands) {
+    llvm::SMRange bytes =
+        shared.diags.convertToSMRange(operand.node->getRange());
+    entries.push_back({bytes.Start, bytes.End, SMLoc()});
+  }
+
+  llvm::BitVector isRemoved(entries.size(), false);
+  if (!composition.hasParentheses)
+    for (const RedundantTrait &redundantTrait : redundantTraits)
+      isRemoved.set(redundantTrait.position);
+  SmallVector<SourceRange> ranges =
+      getRemovalRanges(entries, isRemoved, /*hasTrailingSeparator=*/false);
+
+  for (const RedundantTrait &redundantTrait : redundantTraits)
+    warnRedundantTrait(shared, entries[redundantTrait.position].start,
+                       redundantTrait, ranges[redundantTrait.position]);
+}
+
 AnyValue BinOpNode::emitIR(ExprDest &dest, IREmitter &emitter) const {
   if (kind == kAsPat) {
     emitter.emitError(getLoc(), "'as' patterns are only valid in a 'case' "
@@ -3920,9 +3959,45 @@ AnyValue BinOpNode::emitIR(ExprDest &dest, IREmitter &emitter) const {
     return emitter.emitResult(result.getIfValue(), this, dest);
   }
 
+  // A `&` is nested when an enclosing `&` is collecting operands and this
+  // `&` is one of its operands, or when a conformance list is collecting the
+  // operands of the entry this `&` is. The outermost `&` collects every operand
+  // of the chain, then diagnoses them all at once.
+  bool isAnd = kind == kAnd;
+  IREmitter::TraitComposition *enclosing = emitter.traitComposition;
+  bool isOperand = dest.getContext() == EC_OperatorOperandValue;
+  bool isOperandOfAnd = enclosing && isOperand;
+  bool isListEntry = enclosing && enclosing->listEntryRoot == this;
+  bool isNestedAnd = isAnd && (isOperandOfAnd || isListEntry);
+
+  IREmitter::TraitComposition rootComposition;
+  std::optional<llvm::SaveAndRestore<IREmitter::TraitComposition *>> collecting;
+  if (isAnd && !isNestedAnd)
+    collecting.emplace(emitter.traitComposition, &rootComposition);
+
+  // Records `operand` if it's a trait that isn't itself a `&`.
+  auto collectOperand = [&](const ExprNode *operand, AnyValue value) {
+    if (!isAnd)
+      return;
+    if (operand->getWithoutParens() != operand)
+      emitter.traitComposition->hasParentheses = true;
+    auto trait =
+        sugarDynCastIfPresent<AnyTraitType>(value.getRValueTypeIfResolvable());
+    if (!trait)
+      return;
+    bool isNestedComposition = operand->getWithoutParens()->kind == kAnd;
+    if (isNestedComposition)
+      return;
+    emitter.traitComposition->operands.push_back(
+        {operand, reduceTraitCompositionSymbols(
+                      emitter.shared, trait.getTraitType().getSymbols())});
+  };
+
   // Otherwise we emit the LHS followed by the RHS.
   AnyValue lhsRV = emitter.emitExpr(lhs, EC_OperatorOperandValue);
+  collectOperand(lhs, lhsRV);
   AnyValue rhsRV = emitter.emitExpr(rhs, EC_OperatorOperandValue);
+  collectOperand(rhs, rhsRV);
   if (!lhsRV || !rhsRV)
     return {};
 
@@ -3937,17 +4012,8 @@ AnyValue BinOpNode::emitIR(ExprDest &dest, IREmitter &emitter) const {
           lhsTrait.getTraitType().getSymbols());
       llvm::append_range(symbols, rhsTrait.getTraitType().getSymbols());
       sortAndDeduplicateTraitSymbols(symbols);
-      if (llvm::equal(symbols, lhsTrait.getTraitType().getSymbols())) {
-        emitter.emitWarning(getLoc())
-            << "redundant trait composition: "
-            << ASTType(lhsTrait.getTraitType()) << " already implies "
-            << ASTType(rhsTrait.getTraitType());
-      } else if (llvm::equal(symbols, rhsTrait.getTraitType().getSymbols())) {
-        emitter.emitWarning(getLoc())
-            << "redundant trait composition: "
-            << ASTType(rhsTrait.getTraitType()) << " already implies "
-            << ASTType(lhsTrait.getTraitType());
-      }
+      if (!isNestedAnd)
+        warnRedundantComposition(rootComposition, emitter);
       return emitter.emitResult(TraitType::get(emitter.getContext(), symbols),
                                 this, dest);
     }
