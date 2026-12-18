@@ -720,6 +720,7 @@ def main():
 trait Fooable(Defaultable, ImplicitlyCopyable, TrivialRegisterPassable):
     pass
 
+# expected-warning @below {{redundant trait composition: 'Fooable' already implies 'TrivialRegisterPassable'}}
 struct Leaf(Fooable, TrivialRegisterPassable):
     def __init__(out self):
         pass

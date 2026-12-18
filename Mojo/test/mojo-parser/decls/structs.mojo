@@ -30,6 +30,7 @@ trait RPTTrait(TrivialRegisterPassable):
 # CHECK-LABEL: lit.struct.decl @DtorExample1
 # Trivial destructor because it's trivial and not explicit.
 # CHECK: kgen.witness "__del__is_trivial" : !Bool = {:scalar<bool> true}
+# expected-warning @below {{redundant trait composition: 'TrivialRegisterPassable' already implies 'AnyType'}}
 struct DtorExample1(AnyType, TrivialRegisterPassable):
     var a: Int
 
@@ -37,6 +38,7 @@ struct DtorExample1(AnyType, TrivialRegisterPassable):
 # CHECK-LABEL: lit.struct.decl @DtorExample2
 # Non-trivial destructor because it is explicit.
 # CHECK: kgen.witness "__del__is_trivial" : !Bool = {:scalar<bool> false}
+# expected-warning @below {{redundant trait composition: 'RegisterPassable' already implies 'AnyType'}}
 struct DtorExample2(AnyType, RegisterPassable):
     var a: Int
 

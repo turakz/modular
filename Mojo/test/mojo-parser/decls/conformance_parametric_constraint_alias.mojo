@@ -52,6 +52,7 @@ struct Wrapper[T: Movable, /](
 # methods inherit that constraint as a decl-ref, so witness selection must
 # assume the remapped struct-parameter facts -- an index-ref never matches
 # the decl-ref naming the same parameter.
+# expected-warning @below {{redundant trait composition: 'def[w: Int]() -> SIMD[dtype, w]' already implies 'Deinitable'}}
 comptime _fn_trait[dtype: DType] = ImplicitlyCopyable & Deinitable & (
     def[w: Int]() -> SIMD[dtype, w]
 )

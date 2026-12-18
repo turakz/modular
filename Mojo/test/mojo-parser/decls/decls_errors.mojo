@@ -1132,9 +1132,11 @@ trait Father(GrandFather): # expected-note {{inherited through 'Father' here}}
     pass
 
 # expected-error @below {{'MissingInheriteddef' does not implement all requirements for 'GrandFather'}}
+# expected-warning @below {{redundant trait composition: 'Father' already implies 'GrandFather'}}
 struct MissingInheriteddef(Father, GrandFather, Movable where False):
     pass
 
+# expected-warning @below {{duplicate trait: 'Father' is listed more than once}}
 struct InheritsTwice(Father, Father, Movable where False):
     def foo(self):
         pass

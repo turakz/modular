@@ -58,14 +58,10 @@ SmallVector<TraitSymbolAttr>
 reduceTraitCompositionSymbols(SharedState &shared,
                               ArrayRef<TraitSymbolAttr> symbols);
 
-/// An element of a trait list that another element already implies.
 struct RedundantTrait {
-  /// The element's position in the trait list, which is in source order.
+  /// The element's position in the trait list in source order.
   size_t position;
-  /// The redundant trait, e.g. `Copyable`.
   TraitSymbolAttr traitSymbol;
-  /// The trait elsewhere in the conformance list or composition that already
-  /// implies `traitSymbol`, e.g. `ImplicitlyCopyable`.
   TraitSymbolAttr impliedBy;
 };
 
@@ -76,7 +72,7 @@ struct RedundantTrait {
 /// one like `KeyElement`.
 ///
 /// For example, `Copyable, Movable, ImplicitlyCopyable` gives
-/// `{0, Copyable, ImplicitlyCopyable}` and `{1, Movable, Copyable}`.
+/// `{0, Copyable, ImplicitlyCopyable}` and `{1, Movable, ImplicitlyCopyable}`.
 ///
 /// An element that holds several traits is never redundant itself, but its
 /// traits can make other elements redundant. Of two elements that hold the

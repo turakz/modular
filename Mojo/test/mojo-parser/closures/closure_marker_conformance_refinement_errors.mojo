@@ -21,6 +21,8 @@
 
 # A plain (non-register-passable) struct: capturing it forces the closure to
 # the memory convention.
+# expected-warning @below {{redundant trait composition: 'ImplicitlyCopyable' already implies 'Copyable'}}
+# expected-warning @below {{redundant trait composition: 'ImplicitlyCopyable' already implies 'Movable'}}
 struct MemOnly(Copyable, ImplicitlyCopyable, Movable, Deinitable):
     var x: Int
 

@@ -170,6 +170,7 @@ def rethrowsToRethrow():
         return
 
 
+# expected-warning @below {{redundant trait composition: 'ImplicitlyCopyable' already implies 'Movable'}}
 struct S(ImplicitlyCopyable, Movable):
     var v: Int
 

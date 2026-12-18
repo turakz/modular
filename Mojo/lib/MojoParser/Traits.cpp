@@ -1410,7 +1410,7 @@ LIT::reduceTraitCompositionSymbols(SharedState &shared,
   }
 
   // Keep only the symbols that are not already implied by another symbol in the
-  // composition. `{Movable, AnyType}` will be reduced to `{Movable}`
+  // composition. `{Movable, AnyType}` will be reduced to `{Movable}`.
   SmallVector<TraitSymbolAttr> reduced;
   for (TraitSymbolAttr symbol : symbols) {
     if (!impliedSymbols.contains(symbol))
@@ -1424,38 +1424,49 @@ LIT::reduceTraitCompositionSymbols(SharedState &shared,
 SmallVector<RedundantTrait>
 LIT::findRedundantTraits(SharedState &shared,
                          ArrayRef<SmallVector<TraitSymbolAttr>> traitList) {
-  // Returns a trait held by another element that implies `traitSymbol`, held
-  // at `position`, or null if there is none.
-  auto findImpliedBy = [&](size_t position,
-                           TraitSymbolAttr traitSymbol) -> TraitSymbolAttr {
-    for (auto [otherPosition, otherTraits] : llvm::enumerate(traitList)) {
-      if (otherPosition == position)
-        continue;
-      for (TraitSymbolAttr otherTrait : otherTraits) {
-        // Of two plain duplicates, only the later one is redundant. A
-        // duplicate inside a composition, like `Copyable` in
-        // `Copyable & Hashable`, still makes a plain `Copyable` redundant,
-        // since the composition can't be removed.
-        if (otherTrait == traitSymbol && otherPosition > position &&
-            otherTraits.size() == 1)
-          continue;
-        if (llvm::is_contained(
-                shared.declResolver->getCanonicalTrait(otherTrait).getSymbols(),
-                traitSymbol))
-          return otherTrait;
-      }
-    }
-    return {};
-  };
+  // Flatten the trait list into the total set of requirements.
+  SmallVector<TraitSymbolAttr> allTraits;
+  DenseSet<TraitSymbolAttr> seenTraits;
+  for (const SmallVector<TraitSymbolAttr> &traits : traitList) {
+    llvm::append_range(allTraits, traits);
+    // A plain copy of a trait held by a multi-trait element is a duplicate.
+    if (traits.size() > 1)
+      seenTraits.insert(traits.begin(), traits.end());
+  }
 
+  // Reduce to the traits nothing else in the list implies.
+  SmallVector<TraitSymbolAttr> reduced =
+      reduceTraitCompositionSymbols(shared, allTraits);
+
+  // Process redundant traits.
   SmallVector<RedundantTrait> redundantTraits;
+  // Iterate over each row's position in source and the traits written there.
   for (auto [position, traits] : llvm::enumerate(traitList)) {
+    // Skip conditional traits or aliases.
     if (traits.size() != 1)
       continue;
     TraitSymbolAttr traitSymbol = traits.front();
-    if (TraitSymbolAttr impliedBy = findImpliedBy(position, traitSymbol))
-      redundantTraits.push_back({position, traitSymbol, impliedBy});
+    // Duplicate traits are also redundant.
+    if (seenTraits.contains(traitSymbol)) {
+      redundantTraits.push_back({position, traitSymbol, traitSymbol});
+      continue;
+    }
+    // Leave survivors alone but mark them as visited.
+    if (llvm::is_contained(reduced, traitSymbol)) {
+      seenTraits.insert(traitSymbol);
+      continue;
+    }
+    // The survivor in the reduced set of requirements resolves the trait.
+    for (TraitSymbolAttr survivor : reduced) {
+      TraitType canonicalSurvivor =
+          shared.declResolver->getCanonicalTrait(survivor);
+      if (llvm::is_contained(canonicalSurvivor.getSymbols(), traitSymbol)) {
+        redundantTraits.push_back({position, traitSymbol, survivor});
+        break;
+      }
+    }
   }
+
   return redundantTraits;
 }
 

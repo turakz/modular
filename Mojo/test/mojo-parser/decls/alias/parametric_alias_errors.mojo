@@ -151,6 +151,7 @@ def test_variable_type_parameterization():
 ##===----------------------------------------------------------------------===##
 
 
+# expected-warning @+2 {{redundant trait composition: 'Copyable' already implies 'Movable'}}
 @fieldwise_init
 struct Tag[n: Int](Copyable, Movable):
     pass

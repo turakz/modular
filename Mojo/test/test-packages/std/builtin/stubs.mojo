@@ -541,7 +541,7 @@ struct StringSpan[origin: ImmOrigin](TrivialRegisterPassable):
 comptime StaticString = StringSlice[ImmStaticOrigin]
 
 
-struct InlineLevel(ImplicitlyCopyable, TrivialRegisterPassable):
+struct InlineLevel(TrivialRegisterPassable):
     """The levels the `@inline` decorator accepts."""
 
     var _value: Int
@@ -581,7 +581,7 @@ trait Stringable:
         ...
 
 
-struct String(ErrorConversionTrait, ImplicitlyCopyable, KeyElement):
+struct String(ErrorConversionTrait, ImplicitlyCopyable):
     def __init__(out self):
         pass
 

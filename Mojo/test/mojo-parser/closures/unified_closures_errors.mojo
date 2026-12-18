@@ -313,6 +313,7 @@ def capture_by_move_no_refinement[T: NotMovable](var z: T):
 # COM: capture's type is itself DevicePassable (MOCO-4045). .
 
 
+# expected-warning @+3 {{redundant trait composition: 'TrivialRegisterPassable' already implies 'ImplicitlyCopyable'}}
 @fieldwise_init
 struct RegPassableDevice(
     DevicePassable, ImplicitlyCopyable, TrivialRegisterPassable
