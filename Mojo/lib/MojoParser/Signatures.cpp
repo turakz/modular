@@ -1519,6 +1519,7 @@ ParseResult ParsedConstraint::parseElseMessage(ParserBase &p,
   ExprNode *msgExpr;
   if (p.parseExpression(msgExpr, stmtIndent))
     return failure();
+  messageEndLoc = msgExpr->getRangeEnd();
 
   // Parentheses around the message let it wrap across lines, the way the
   // parenthesized form's message wraps inside the condition's parentheses.

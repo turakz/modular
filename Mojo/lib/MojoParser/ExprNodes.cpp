@@ -4244,6 +4244,32 @@ ExprNode::ELVIITResult BinOpNode::emitLValueIfImplicitlyTyped(
 }
 
 AnyValue BinOpNode::emitIR(ExprDest &dest, IREmitter &emitter) const {
+  // Only the `&` chain at the top of a conformance list entry records its
+  // operands, in source order. Each node of that chain expects its `&`
+  // operands next, so a `&` anywhere else is emitted as usual.
+  bool isEntryChain = kind == kAnd && emitter.traitOperands &&
+                      emitter.expectedTraitChainNode == this;
+  auto expectedChainNode = [&](const ExprNode *operand) -> const ExprNode * {
+    const ExprNode *inner = operand->getWithoutParens();
+    return isEntryChain && inner->kind == kAnd ? inner : nullptr;
+  };
+  auto recordTraitOperand = [&](const ExprNode *operand, AnyValue value) {
+    if (!isEntryChain || !value)
+      return;
+    if (operand->getWithoutParens()->kind == kAnd)
+      return;
+    auto trait =
+        sugarDynCastIfPresent<AnyTraitType>(value.getRValueTypeIfResolvable());
+    if (!trait)
+      return;
+    emitter.traitOperands->push_back(IREmitter::TraitOperand{
+        operand,
+        SmallVector<TraitSymbolAttr>(
+            emitter.shared.declResolver->getCanonicalTrait(trait.getTraitType())
+                .getSymbols()),
+        ASTType(trait.getTraitType())});
+  };
+
   if (kind == kAsPat) {
     emitter.emitError(getLoc(), "'as' patterns are only valid in a 'case' "
                                 "clause");
@@ -4269,9 +4295,20 @@ AnyValue BinOpNode::emitIR(ExprDest &dest, IREmitter &emitter) const {
     return emitter.emitResult(result.getIfValue(), this, dest);
   }
 
-  // Otherwise we emit the LHS followed by the RHS.
-  AnyValue lhsRV = emitter.emitExpr(lhs, EC_OperatorOperandValue);
-  AnyValue rhsRV = emitter.emitExpr(rhs, EC_OperatorOperandValue);
+  // Otherwise we emit and record the LHS followed by the RHS.
+  AnyValue lhsRV, rhsRV;
+  {
+    llvm::SaveAndRestore<const ExprNode *> expect(
+        emitter.expectedTraitChainNode, expectedChainNode(lhs));
+    lhsRV = emitter.emitExpr(lhs, EC_OperatorOperandValue);
+  }
+  recordTraitOperand(lhs, lhsRV);
+  {
+    llvm::SaveAndRestore<const ExprNode *> expect(
+        emitter.expectedTraitChainNode, expectedChainNode(rhs));
+    rhsRV = emitter.emitExpr(rhs, EC_OperatorOperandValue);
+  }
+  recordTraitOperand(rhs, rhsRV);
   if (!lhsRV || !rhsRV)
     return {};
 
@@ -4291,12 +4328,14 @@ AnyValue BinOpNode::emitIR(ExprDest &dest, IREmitter &emitter) const {
                                             getRange())))
         return {};
 
-      if (llvm::equal(symbols, lhsTrait.getTraitType().getSymbols())) {
+      if (!isEntryChain &&
+          llvm::equal(symbols, lhsTrait.getTraitType().getSymbols())) {
         emitter.emitWarning(getLoc())
             << "redundant trait composition: "
             << ASTType(lhsTrait.getTraitType()) << " already implies "
             << ASTType(rhsTrait.getTraitType());
-      } else if (llvm::equal(symbols, rhsTrait.getTraitType().getSymbols())) {
+      } else if (!isEntryChain &&
+                 llvm::equal(symbols, rhsTrait.getTraitType().getSymbols())) {
         emitter.emitWarning(getLoc())
             << "redundant trait composition: "
             << ASTType(rhsTrait.getTraitType()) << " already implies "

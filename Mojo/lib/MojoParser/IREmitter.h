@@ -266,6 +266,26 @@ public:
   // be discarded eventually). E.g, when emitting things like `type_of`.
   bool isSpeculativeEmitting = false;
 
+  /// One trait operand of a `&` chain, like `Copyable` in `Copyable &
+  /// Hashable`, or a whole conformance entry.
+  struct TraitOperand {
+    /// Operand's expr (for its loc and fix-its).
+    const ExprNode *expr;
+    SmallVector<TraitSymbolAttr> requirements;
+    /// The operand's type as written, alias sugar included, for messages.
+    ASTType writtenType;
+  };
+
+  /// When a conformance list entry is emitted, the operands of its `&` chain
+  /// are collected here (in source-order). Null otherwise (not every emitter
+  /// will populate it).
+  SmallVector<TraitOperand> *traitOperands = nullptr;
+
+  /// While `traitOperands` is collected, the `&` node of the entry's own chain
+  /// that is expected to be emitted next. A `&` anywhere else in the entry,
+  /// like the one inside `Foo[A & B]`, never matches, so it is not collected.
+  const ExprNode *expectedTraitChainNode = nullptr;
+
   /// Return information about the scope we're looking into.
   ASTDecl &getDeclScope() const { return declScope; }
 

@@ -49,6 +49,7 @@
 #include "mlir/Transforms/RegionUtils.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/ScopeExit.h"
+#include "llvm/ADT/SetOperations.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/ADT/TypeSwitch.h"
 #include "llvm/Support/MathExtras.h"
@@ -3242,9 +3243,34 @@ struct ParsedTraitConstraint {
 struct ParsedConformanceEntry {
   ExprNode *typeExpr = nullptr;
   SMLoc loc;
+  /// The entry's last token: the end of its type, its `where` expr,
+  /// or its `else` chunk. Used for fix-its.
+  SMLoc lastTokLoc;
   std::optional<ParsedConstraint> constraint;
   /// Set for the `not Trait` spelling.
   bool isNegated = false;
+};
+
+/// An entry in a parsed conformance list, which is used
+/// for simplifying redundant traits during conformance resolution.
+struct ResolvedConformanceEntry {
+  TraitType traitType;
+  ConstraintAttr constraint;
+  /// The entry's proposition, canonicalized.
+  TypedAttr prop;
+  /// The entry's operands in source-order: one per operand in a composition
+  /// expression, or the entry itself.
+  SmallVector<IREmitter::TraitOperand> operands;
+};
+
+/// One operand of a conformance list, located by its entry's source-order
+/// index. e.g. `struct S(Copyable & Hashable, Movable)`, where Copyable and
+/// Hashable map to entry 0, and Movable to entry 1.
+struct ConformanceOperand {
+  size_t entryIdx;
+  const IREmitter::TraitOperand *operand;
+  /// The traits the operand names, without their ancestors.
+  SmallVector<TraitSymbolAttr> reduced;
 };
 
 /// An explicitly listed conformance: its constraint, plus whether the entry was
@@ -3565,6 +3591,7 @@ static ParseResult parseOptionalConformanceListSyntax(
 
     if (p.parseExpression(conformance.typeExpr, stmtIndent))
       return failure();
+    conformance.lastTokLoc = conformance.typeExpr->getRangeEnd();
 
     SMLoc whereLoc = p.getToken().getLoc();
     if (p.consumeIfSoftIdentifier("where")) {
@@ -3584,6 +3611,7 @@ static ParseResult parseOptionalConformanceListSyntax(
       ExprNode *parsed;
       if (p.parseExpression(parsed, stmtIndent))
         return failure();
+      conformance.lastTokLoc = parsed->getRangeEnd();
       // Only the `where (condition, "message")` version is handled here.
       // The `else` version is shared with the `not` case below.
       if (constraint.extractParenthesizedMessage(p, parsed))
@@ -3606,6 +3634,9 @@ static ParseResult parseOptionalConformanceListSyntax(
         return failure();
     }
 
+    if (conformance.constraint &&
+        conformance.constraint->messageEndLoc.isValid())
+      conformance.lastTokLoc = conformance.constraint->messageEndLoc;
     parsedConformances.push_back(conformance);
     return success();
   };
@@ -3630,12 +3661,17 @@ static ParseResult parseOptionalConformanceListSyntax(
 /// explicitly listed in the conformance list (regardless of whether they have
 /// a where clause). This is used to give explicit constraints precedence over
 /// propagated ones during constraint map building.
+///
+/// `resolvedConformances` (if provided) will be populated with one record
+/// per parsed entry, in source order: what the entry resolved to and its
+/// operands. The redundant trait check reads it once constraints are built.
 static ParseResult resolveConformanceList(
     ArrayRef<ParsedConformanceEntry> parsedConformances, ASTDecl &declScope,
     ASTDecl &decl, SharedState &shared,
     DenseSet<TraitSymbolAttr> &immediateParents,
     SmallVectorImpl<ParsedTraitConstraint> *traitConstraints = nullptr,
-    DenseSet<TraitSymbolAttr> *explicitTraits = nullptr) {
+    DenseSet<TraitSymbolAttr> *explicitTraits = nullptr,
+    SmallVectorImpl<ResolvedConformanceEntry> *resolvedConformances = nullptr) {
 
   // Helper to emit an error for a non-trait type in a conformance list.
   auto emitNonTraitTypeInConformanceListError = [&](Type type, SMLoc loc) {
@@ -3673,7 +3709,17 @@ static ParseResult resolveConformanceList(
           /*createIfMissing=*/true);
 
   for (const ParsedConformanceEntry &conformance : parsedConformances) {
+    // Init placeholders for resolved conformance entries and maintain
+    // source-order positions (the indexes).
+    if (resolvedConformances)
+      resolvedConformances->emplace_back();
+
     IREmitter typeEmitter(declScope, EC_Type);
+    if (resolvedConformances) {
+      typeEmitter.traitOperands = &resolvedConformances->back().operands;
+      typeEmitter.expectedTraitChainNode =
+          conformance.typeExpr->getWithoutParens();
+    }
     ASTType type = typeEmitter.emitExprType(conformance.typeExpr,
                                             TypeStrictness::kParametric);
     if (!type)
@@ -3723,6 +3769,20 @@ static ParseResult resolveConformanceList(
       constraint = ConstraintAttr::get(
           simplifiedProp, shared.diags.translateLocation(conformance.loc),
           conformance.constraint->message);
+    }
+
+    if (resolvedConformances) {
+      ResolvedConformanceEntry &resolvedConformance =
+          resolvedConformances->back();
+      resolvedConformance.traitType = traitType;
+      resolvedConformance.constraint = constraint;
+      resolvedConformance.prop = getCanonicalAttr(constraint.getProposition());
+      if (resolvedConformance.operands.empty())
+        resolvedConformance.operands.push_back(IREmitter::TraitOperand{
+            conformance.typeExpr,
+            SmallVector<TraitSymbolAttr>(
+                shared.declResolver->getCanonicalTrait(traitType).getSymbols()),
+            type});
     }
 
     // If we want to extra information to detect conflict conditional
@@ -3798,6 +3858,370 @@ static ParseResult resolveConformanceList(
     }
   }
   return success();
+}
+
+/// Flattens a struct's resolved conformance list into its operands in
+/// source-order so that every operand can be compared with every other one.
+static SmallVector<ConformanceOperand> collectConformanceOperands(
+    ArrayRef<ResolvedConformanceEntry> resolvedConformances,
+    SharedState &shared) {
+  SmallVector<ConformanceOperand> operands;
+  for (auto [entryIdx, resolved] : llvm::enumerate(resolvedConformances))
+    for (const IREmitter::TraitOperand &operand : resolved.operands)
+      operands.push_back(
+          {entryIdx, &operand,
+           reduceTraitCompositionSymbols(shared, operand.requirements)});
+  return operands;
+}
+
+/// Marks the redundant operands of a struct's conformance list: those whose
+/// traits another operand with the same condition already provides. A `not`
+/// entry is never removed and never makes another operand redundant.
+static llvm::BitVector selectRedundantOperands(
+    ArrayRef<ConformanceOperand> operands,
+    ArrayRef<ParsedConformanceEntry> parsedConformances,
+    ArrayRef<ResolvedConformanceEntry> resolvedConformances) {
+  auto isNegated = [&](const ConformanceOperand &operand) {
+    return parsedConformances[operand.entryIdx].isNegated;
+  };
+  auto propOf = [&](const ConformanceOperand &operand) {
+    return resolvedConformances[operand.entryIdx].prop;
+  };
+
+  // Whether the operand names several traits.
+  auto isComposition = [](const ConformanceOperand &operand) {
+    return operand.reduced.size() > 1;
+  };
+
+  // The order operands are processed decides which one is removed.
+  // Some spellings express intent (that would otherwise be lost).
+  //    Duplicate traits are processed last to first so the first
+  // occurrence is kept.
+  //    Single traits are processed before compositions because a
+  // composition of several traits, like the alias `KeyElement`,
+  // expresses intent about its parts.
+  SmallVector<size_t> visitOrder;
+  for (size_t candidateIdx = operands.size(); candidateIdx-- > 0;)
+    visitOrder.push_back(candidateIdx);
+  std::stable_partition(visitOrder.begin(), visitOrder.end(),
+                        [&](size_t candidateIdx) {
+                          return !isComposition(operands[candidateIdx]);
+                        });
+
+  // An operand is redundant if the other operands still kept, under the same
+  // condition, already provide all of its traits.
+  llvm::BitVector isRemoved(operands.size());
+  for (size_t candidateIdx : visitOrder) {
+    const ConformanceOperand &candidate = operands[candidateIdx];
+    if (isNegated(candidate))
+      continue;
+    llvm::SmallDenseSet<TraitSymbolAttr> othersProvide;
+    for (auto [otherIdx, other] : llvm::enumerate(operands))
+      if (otherIdx != candidateIdx && !isRemoved.test(otherIdx) &&
+          !isNegated(other) && propOf(other) == propOf(candidate))
+        othersProvide.insert_range(other.operand->requirements);
+    if (llvm::set_is_subset(candidate.operand->requirements, othersProvide))
+      isRemoved.set(candidateIdx);
+  }
+
+  return isRemoved;
+}
+
+/// Whether removing operand `candidateIdx` leaves `traitConstraints` unchanged:
+/// every trait it provides keeps the same condition and the same message. This
+/// asks `buildTraitConstraintsMap`'s question for the list without the operand,
+/// using the same rules, without emitting the builder's errors: a trait another
+/// kept entry lists takes that entry's constraint, an injected trait
+/// (`AnyType`, `Deinitable`, `Movable`) is unconditional, and any other trait
+/// merges what the kept entries propagate the way
+/// `resolvePropagatedConstraints` does.
+static bool isSafeToRemove(
+    size_t candidateIdx, ArrayRef<ConformanceOperand> operands,
+    const llvm::BitVector &isRemoved,
+    ArrayRef<ResolvedConformanceEntry> resolvedConformances,
+    const DenseMap<TraitSymbolAttr, ConstraintAttr> &traitConstraints,
+    const DenseSet<TraitSymbolAttr> &compilerInjectedTraits,
+    SharedState &shared) {
+  ConstraintAttr unconditional =
+      getUnconditionalConstraint(shared.getContext());
+  auto isSameConstraint = [](ConstraintAttr lhs, ConstraintAttr rhs) {
+    if (!lhs || !rhs)
+      return lhs == rhs;
+    return getCanonicalAttr(lhs.getProposition()) ==
+               getCanonicalAttr(rhs.getProposition()) &&
+           lhs.getMessage() == rhs.getMessage();
+  };
+  // Merges the constraints an ancestor is reached with, by the rules
+  // `resolvePropagatedConstraints` applies: any unconditional path makes it
+  // unconditional, and paths that agree keep their message only if they all
+  // carry the same one. Returns null when the paths disagree.
+  auto mergePropagated = [&](ArrayRef<ConstraintAttr> paths) {
+    if (llvm::any_of(paths, [](ConstraintAttr c) {
+          return isTriviallyTrueProposition(c.getProposition());
+        }))
+      return unconditional;
+    TypedAttr firstProp = getCanonicalAttr(paths.front().getProposition());
+    if (!llvm::all_of(paths, [&](ConstraintAttr c) {
+          return getCanonicalAttr(c.getProposition()) == firstProp;
+        }))
+      return ConstraintAttr();
+    StringAttr message = paths.front().getMessage();
+    bool allSameMessage = llvm::all_of(
+        paths, [&](ConstraintAttr c) { return c.getMessage() == message; });
+    return ConstraintAttr::get(firstProp, paths.front().getLoc(),
+                               allSameMessage ? message : StringAttr());
+  };
+
+  for (TraitSymbolAttr trait : operands[candidateIdx].operand->requirements) {
+    ConstraintAttr listed;
+    SmallVector<ConstraintAttr> propagated;
+    for (auto [otherIdx, other] : llvm::enumerate(operands)) {
+      if (otherIdx == candidateIdx || isRemoved.test(otherIdx) ||
+          !llvm::is_contained(other.operand->requirements, trait))
+        continue;
+      ConstraintAttr constraint =
+          resolvedConformances[other.entryIdx].constraint;
+      if (llvm::is_contained(other.reduced, trait))
+        listed = constraint;
+      else
+        propagated.push_back(constraint);
+    }
+    ConstraintAttr withoutOperand;
+    if (listed)
+      withoutOperand = listed;
+    else if (compilerInjectedTraits.contains(trait))
+      withoutOperand = unconditional;
+    else if (!propagated.empty())
+      withoutOperand = mergePropagated(propagated);
+    if (!isSameConstraint(traitConstraints.lookup(trait), withoutOperand))
+      return false;
+  }
+  return true;
+}
+
+/// Whether the source from `start` to `end`, outside `elements`, holds a `#`
+/// comment. `elements` are in source order and lie between `start` and `end`.
+static bool hasCommentBetween(const char *start, const char *end,
+                              ArrayRef<llvm::SMRange> elements) {
+  const char *gapStart = start;
+  for (llvm::SMRange element : elements) {
+    if (StringRef(gapStart, element.Start.getPointer() - gapStart)
+            .contains('#'))
+      return true;
+    gapStart = element.End.getPointer();
+  }
+  return StringRef(gapStart, end - gapStart).contains('#');
+}
+
+/// Returns the fix-its that remove the conformance list entries `isRemoved`
+/// marks, given the source range of every entry. Consecutive removed entries
+/// share one fix-it, so no two fix-its overlap. They are removed through their
+/// comma and the blanks after it or, at the end of the list, from the end of
+/// the kept entry before them, so a trailing comma stays. A fix-it never
+/// deletes or orphans a `#` comment, so removed entries whose range holds one,
+/// or that a comment follows on their line, get none.
+static SmallVector<std::optional<FixIt>>
+getFixItsToRemoveConformances(ArrayRef<llvm::SMRange> entries,
+                              const llvm::BitVector &isRemoved) {
+  SmallVector<std::optional<FixIt>> fixIts(entries.size());
+  for (size_t runFirst = 0; runFirst < entries.size();) {
+    if (!isRemoved.test(runFirst)) {
+      ++runFirst;
+      continue;
+    }
+    size_t runLast = runFirst;
+    while (runLast + 1 < entries.size() && isRemoved.test(runLast + 1))
+      ++runLast;
+    bool hasKeptEntryAfter = runLast + 1 < entries.size();
+    assert((hasKeptEntryAfter || runFirst > 0) &&
+           "a conformance list keeps an entry");
+
+    // A comment right after the run, on its line, may describe it, so the user
+    // decides what to do with both.
+    StringRef afterRun =
+        StringRef(entries[runLast].End.getPointer()).ltrim(" \t");
+    afterRun.consume_front(",");
+    if (afterRun.ltrim(" \t").starts_with("#")) {
+      runFirst = runLast + 1;
+      continue;
+    }
+
+    const char *removeStart = hasKeptEntryAfter
+                                  ? entries[runFirst].Start.getPointer()
+                                  : entries[runFirst - 1].End.getPointer();
+    const char *removeEnd = entries[runLast].End.getPointer();
+    if (hasKeptEntryAfter) {
+      // Stop after the run's comma and the blanks that follow it, so a comment
+      // above the next entry stays.
+      StringRef gap(removeEnd,
+                    entries[runLast + 1].Start.getPointer() - removeEnd);
+      removeEnd = gap.drop_front(gap.find(',') + 1).ltrim().data();
+    }
+    if (!hasCommentBetween(removeStart, removeEnd,
+                           entries.slice(runFirst, runLast - runFirst + 1)))
+      for (size_t entryIdx = runFirst; entryIdx <= runLast; ++entryIdx)
+        fixIts[entryIdx] =
+            FixIt(SourceRange::getByteLevel(SMLoc::getFromPointer(removeStart),
+                                            SMLoc::getFromPointer(removeEnd)),
+                  "");
+    runFirst = runLast + 1;
+  }
+  return fixIts;
+}
+
+/// Returns the fix-it that rewrites the conformance list entry `typeExpr`, an
+/// `&` of `operands`, to the `&` of the operands it keeps. A fix-it never
+/// deletes a `#` comment, so an entry with one between its operands gets none.
+static std::optional<FixIt> getFixItToKeepOperands(
+    const ExprNode *typeExpr, ArrayRef<IREmitter::TraitOperand> operands,
+    const DenseSet<const ExprNode *> &removedExprs, SharedState &shared) {
+  SmallVector<llvm::SMRange> operandRanges;
+  SmallVector<StringRef> keptOperands;
+  for (const IREmitter::TraitOperand &operand : operands) {
+    llvm::SMRange range =
+        shared.diags.convertToSMRange(operand.expr->getRange());
+    operandRanges.push_back(range);
+    if (!removedExprs.contains(operand.expr))
+      keptOperands.push_back(
+          StringRef(range.Start.getPointer(),
+                    range.End.getPointer() - range.Start.getPointer()));
+  }
+  llvm::SMRange entry = shared.diags.convertToSMRange(typeExpr->getRange());
+  if (hasCommentBetween(entry.Start.getPointer(), entry.End.getPointer(),
+                        operandRanges))
+    return std::nullopt;
+  return FixIt(SourceRange::getByteLevel(entry.Start, entry.End),
+               llvm::join(keptOperands, " & "));
+}
+
+/// Warns about the operands of a struct's conformance list whose traits the
+/// rest of the list already provides, e.g. `Copyable` in
+/// `struct Foo(Copyable, ImplicitlyCopyable)`, with a fix-it that removes
+/// them. Lists with closure traits are skipped.
+static void warnRedundantConformances(
+    ArrayRef<ParsedConformanceEntry> parsedConformances,
+    ArrayRef<ResolvedConformanceEntry> resolvedConformances,
+    const DenseMap<TraitSymbolAttr, ConstraintAttr> &traitConstraints,
+    const DenseSet<TraitSymbolAttr> &compilerInjectedTraits,
+    SharedState &shared) {
+  if (llvm::any_of(resolvedConformances,
+                   [&](const ResolvedConformanceEntry &entry) {
+                     return !entry.traitType || !entry.constraint ||
+                            extractClosureSymbol(shared, entry.traitType);
+                   }))
+    return;
+
+  SmallVector<ConformanceOperand> operands =
+      collectConformanceOperands(resolvedConformances, shared);
+
+  llvm::BitVector isRedundant = selectRedundantOperands(
+      operands, parsedConformances, resolvedConformances);
+  // Remove the redundant operands one at a time, each only if the constraints
+  // stay the same given the removals before it. One whose removal would
+  // change a constraint stays in the list, and is still reported, without a
+  // fix-it.
+  llvm::BitVector isRemoved(operands.size());
+  llvm::BitVector isReportedOnly(operands.size());
+  for (size_t candidateIdx = operands.size(); candidateIdx-- > 0;) {
+    if (!isRedundant.test(candidateIdx))
+      continue;
+    if (isSafeToRemove(candidateIdx, operands, isRemoved, resolvedConformances,
+                       traitConstraints, compilerInjectedTraits, shared))
+      isRemoved.set(candidateIdx);
+    else
+      isReportedOnly.set(candidateIdx);
+  }
+  if (isRemoved.none() && isReportedOnly.none())
+    return;
+
+  // Fix-its: an entry whose operands are all removed is removed from the list,
+  // and an entry that keeps some of them is rewritten with only those.
+  DenseSet<const ExprNode *> removedExprs;
+  for (auto [candidateIdx, candidate] : llvm::enumerate(operands))
+    if (isRemoved.test(candidateIdx))
+      removedExprs.insert(candidate.operand->expr);
+  auto isOperandRemoved = [&](const IREmitter::TraitOperand &operand) {
+    return removedExprs.contains(operand.expr);
+  };
+
+  SmallVector<llvm::SMRange> entryRanges;
+  llvm::BitVector isEntryRemoved(parsedConformances.size());
+  for (auto [entryIdx, parsed] : llvm::enumerate(parsedConformances)) {
+    SMLoc end =
+        shared.diags
+            .convertToSMRange(SourceRange(parsed.lastTokLoc, parsed.lastTokLoc))
+            .End;
+    entryRanges.push_back({parsed.loc, end});
+    if (llvm::all_of(resolvedConformances[entryIdx].operands, isOperandRemoved))
+      isEntryRemoved.set(entryIdx);
+  }
+
+  SmallVector<std::optional<FixIt>> entryFixIts =
+      getFixItsToRemoveConformances(entryRanges, isEntryRemoved);
+  for (auto [entryIdx, resolved] : llvm::enumerate(resolvedConformances))
+    if (!isEntryRemoved.test(entryIdx) &&
+        llvm::any_of(resolved.operands, isOperandRemoved))
+      entryFixIts[entryIdx] =
+          getFixItToKeepOperands(parsedConformances[entryIdx].typeExpr,
+                                 resolved.operands, removedExprs, shared);
+
+  // Each removed operand gets a warning that names the first kept operand it
+  // is implied by, or, when only several together imply it, all of those.
+  MLIRContext *context = shared.getContext();
+  for (auto [candidateIdx, candidate] : llvm::enumerate(operands)) {
+    if (!isRemoved.test(candidateIdx) && !isReportedOnly.test(candidateIdx))
+      continue;
+    ArrayRef<TraitSymbolAttr> requirements = candidate.operand->requirements;
+    TypedAttr prop = resolvedConformances[candidate.entryIdx].prop;
+    auto canImply = [&](size_t otherIdx) {
+      return otherIdx != candidateIdx && !isRemoved.test(otherIdx) &&
+             !parsedConformances[operands[otherIdx].entryIdx].isNegated &&
+             resolvedConformances[operands[otherIdx].entryIdx].prop == prop;
+    };
+
+    SmallVector<TraitSymbolAttr> impliedBy;
+    // The single kept operand it is implied by, when there is one.
+    const IREmitter::TraitOperand *impliedByOperand = nullptr;
+    for (auto [otherIdx, other] : llvm::enumerate(operands)) {
+      if (canImply(otherIdx) &&
+          llvm::all_of(requirements, [&](TraitSymbolAttr trait) {
+            return llvm::is_contained(other.operand->requirements, trait);
+          })) {
+        impliedByOperand = other.operand;
+        impliedBy.assign(other.operand->requirements.begin(),
+                         other.operand->requirements.end());
+        break;
+      }
+    }
+    if (impliedBy.empty()) {
+      for (auto [otherIdx, other] : llvm::enumerate(operands))
+        if (canImply(otherIdx) &&
+            llvm::any_of(candidate.reduced, [&](TraitSymbolAttr trait) {
+              return llvm::is_contained(other.operand->requirements, trait);
+            }))
+          llvm::append_range(impliedBy, other.operand->requirements);
+      sortAndDeduplicateTraitSymbols(impliedBy);
+    }
+
+    const ExprNode *candidateExpr = candidate.operand->expr;
+    MojoInflightDiag diag = shared.emitWarning(
+        shared.diags.convertToSMRange(candidateExpr->getRange()).Start);
+    // Print the types as written, so an alias keeps its name (the diagnostic
+    // explains it with an "is aka" note).
+    ASTType writtenType = candidate.operand->writtenType;
+    diag << "redundant trait composition: ";
+    if (llvm::equal(impliedBy, requirements))
+      diag << writtenType << " is listed more than once";
+    else if (impliedByOperand)
+      diag << impliedByOperand->writtenType << " already implies "
+           << writtenType;
+    else
+      diag << ASTType(TraitType::get(context, impliedBy)) << " already implies "
+           << writtenType;
+    diag << candidateExpr->getRange();
+    if (isRemoved.test(candidateIdx) && entryFixIts[candidate.entryIdx])
+      diag << *entryFixIts[candidate.entryIdx];
+  }
 }
 
 bool isTrivialRegisterPassable(CallNode *callNode) {
@@ -4125,11 +4549,12 @@ LogicalResult StructASTDecl::resolveSignature(Lexer &lexer) {
   TypeCheckedParamList &paramSignature = *paramSignatureOrError;
 
   DenseSet<TraitSymbolAttr> explicitTraits;
+  SmallVector<ResolvedConformanceEntry> resolvedConformances;
   {
     DenseSet<TraitSymbolAttr> immediateParents; // unused.
     if (resolveConformanceList(parsedConformances, sigDecl, *this, shared,
                                immediateParents, &parsedConstraints,
-                               &explicitTraits))
+                               &explicitTraits, &resolvedConformances))
       return failure();
   }
 
@@ -4189,6 +4614,9 @@ LogicalResult StructASTDecl::resolveSignature(Lexer &lexer) {
                                       compilerInjectedTraits, traitConstraints,
                                       shared)))
     setErroneous();
+  else if (!sigDecl.isErroneous())
+    warnRedundantConformances(parsedConformances, resolvedConformances,
+                              traitConstraints, compilerInjectedTraits, shared);
 
   auto paramsArrayAttr =
       ParamDeclArrayAttr::get(getContext(), paramSignature.paramDeclAttrs);

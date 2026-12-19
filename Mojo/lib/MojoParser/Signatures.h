@@ -90,6 +90,9 @@ struct ParsedConstraint {
   /// `where (condition, "message")` or the `where condition else "message"`
   /// form. Null if no message was written.
   StringAttr message;
+  /// The last token of a `where condition else "message"` message, including
+  /// any parentheses around it. Null for the other forms.
+  SMLoc messageEndLoc;
 
   /// Parse a `where` clause's condition and its optional message.
   ParseResult parse(ParserBase &p, std::optional<size_t> stmtIndent);
